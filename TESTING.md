@@ -64,3 +64,24 @@ consecutive runs on the practice set produced byte-identical output trees
   solution file for that instance instead of crashing the run.
 - Instances are processed independently: one bad instance cannot affect
   the others, and every instance directory gets a `solution.txt`.
+
+## Improvement round (2026-12-07)
+
+Changes versus the first submission: phase-2 children are tried in
+heuristic order, and the search runs in three rotated frames (phase-1 axis
+U/D, R/L, F/B) sharing one per-cube node budget (60M per cube, 550M per
+set; phase A capped at 4M nodes per frame, each improvement round at 20M).
+Same official checker, same practice set:
+
+| set | first submission | this version |
+|-----|------------------|--------------|
+| practice | 649,939 (avg 20.1 moves, ~8 s) | **691,638** (avg 19.2 moves, ~28 s) |
+| random seed 20261207 | 628,793 | 705,530 |
+| random seed 987654321 | 655,895 | 721,372 |
+| random seed 555777 | 700,249 | 722,134 |
+
+Determinism re-verified: two consecutive runs on the practice set produced
+byte-identical output trees (`diff -r` clean), as did a repeat run on the
+first random set. Every instance in every set was answered with a valid
+solving string (10/10 per set). Full-run wall time stayed at ~28 s per set
+of 10 against the 60 s grading limit.

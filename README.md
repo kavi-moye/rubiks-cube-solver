@@ -35,14 +35,19 @@ Kociemba's two-phase algorithm, implemented from scratch:
   permutation, slice permutation), built at startup in about two seconds.
 - **Search** — phase 1 is an IDA* bounded by its own length; whenever a
   prefix reaches the phase-2 subgroup, phase 2 finishes it within the
-  remaining total length (itself an IDA*). A first solution (total ≤ 24) is
-  then improved one move at a time; each improvement round has a node
-  sub-budget, so an expensive optimality proof can never starve the set.
-  Move sequences use axis-canonical ordering (no face twice in a row,
-  opposite faces in a fixed order), and the seam between the phases is
-  merged.
+  remaining total length (itself an IDA* with heuristic-ordered children).
+  A first solution (total ≤ 24) is then improved one move at a time; each
+  improvement round has a node sub-budget, so an expensive optimality
+  proof can never starve the set. Move sequences use axis-canonical
+  ordering (no face twice in a row, opposite faces in a fixed order), and
+  the seam between the phases is merged.
+- **Three frames** — the whole search runs in three rotated frames of the
+  cube (the phase-1 subgroup axis taken as U/D, R/L and F/B in turn) under
+  one shared per-cube node budget: phase A in every frame, then phase-B
+  improvement in order of increasing phase-A length. The shortest solution
+  wins and is mapped back into the original frame.
 
-On the kit's practice set the solver averages 20.1 moves per cube and
+On the kit's practice set the solver averages 19.2 moves per cube and
 scores 649,939 of 1,000,000 against the house baseline's 585,405
 (see `TESTING.md` for the full results).
 

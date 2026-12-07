@@ -7,10 +7,13 @@
 // the half-turn metric (U, U2, U', ...) that solves the cube.
 //
 // Method: a two-phase search (Kociemba's algorithm), implemented from scratch
-// with no dependencies. All move and pruning tables are generated at startup
-// from the cubie model, so the repository ships no data files. The search is
-// budgeted by node counts, never by the clock, so two runs on the same input
-// produce byte-identical output.
+// with no dependencies, run in three rotated frames of the cube (the phase-1
+// subgroup axis taken as U/D, R/L and F/B in turn): each frame is solved
+// independently under one shared node budget and the shortest solution wins,
+// mapped back into the original frame. All move and pruning tables are
+// generated at startup from the cubie model, so the repository ships no data
+// files. The search is budgeted by node counts, never by the clock, so two
+// runs on the same input produce byte-identical output.
 //
 // Layout of this file:
 //   1. cubie model (corner/edge permutations and orientations)
@@ -426,17 +429,23 @@ function moveAllowed(face: number, prevFace: number): boolean {
 /** Marker exception: the deterministic node budget is exhausted. */
 class BudgetOut {}
 
+/** Marker exception: the soft per-d1 node cap is exhausted (skip this d1). */
+class CapOut {}
+
 let nodeBudget = 0;
 let nodesUsed = 0;
 // Per-round sub-budget: an improvement round that cannot find a shorter
 // solution quickly is cut off instead of burning the whole cube budget on
 // the (very expensive) exhaustive proof that none exists.
-let roundCap = Infinity;
-let roundStart = 0;
+// Soft node cap for the current sub-task (one frame's phase A, or one
+// improvement round): exceeding it abandons the sub-task, not the cube.
+let subCap = Infinity;
+let subStart = 0;
 
 function spendNode(): void {
   nodesUsed++;
-  if (nodesUsed > nodeBudget || nodesUsed - roundStart > roundCap) throw new BudgetOut();
+  if (nodesUsed > nodeBudget) throw new BudgetOut();
+  if (nodesUsed - subStart > subCap) throw new CapOut();
 }
 
 // --- Phase 2: depth-bounded DFS over (cornerPerm, udEdgePerm, slicePerm). --
@@ -458,6 +467,22 @@ function phase2Search(cperm: number, eperm: number, sperm: number, limit: number
   return null;
 }
 
+// Scratch buffers for child generation in phase2Dfs (max 10 children),
+// one row per recursion depth (depth == path2.length at entry).
+const MAXD2 = 40;
+const kidHAll: Int32Array[] = [];
+const kidMAll: Int32Array[] = [];
+const kidCAll: Int32Array[] = [];
+const kidEAll: Int32Array[] = [];
+const kidSAll: Int32Array[] = [];
+for (let i = 0; i < MAXD2; i++) {
+  kidHAll.push(new Int32Array(10));
+  kidMAll.push(new Int32Array(10));
+  kidCAll.push(new Int32Array(10));
+  kidEAll.push(new Int32Array(10));
+  kidSAll.push(new Int32Array(10));
+}
+
 function phase2Dfs(cperm: number, eperm: number, sperm: number, depthLeft: number, prevFace: number): boolean {
   spendNode();
   const h = Math.max(
@@ -466,17 +491,38 @@ function phase2Dfs(cperm: number, eperm: number, sperm: number, depthLeft: numbe
   );
   if (h > depthLeft) return false;
   if (h === 0) return true;
+  // Generate children, pre-prune by their heuristic, try most promising first.
+  const kidH = kidHAll[path2.length];
+  const kidM = kidMAll[path2.length];
+  const kidC = kidCAll[path2.length];
+  const kidE = kidEAll[path2.length];
+  const kidS = kidSAll[path2.length];
+  let nk = 0;
   for (const m of PHASE2_MOVES) {
     const face = (m / 3) | 0;
     if (!moveAllowed(face, prevFace)) continue;
+    const nc = cornerPermMove[cperm * 18 + m];
+    const ne = udEdgePermMove[eperm * 18 + m];
+    const ns = slicePermMove[sperm * 18 + m];
+    const ch = Math.max(pruneCorner[nc * SLICE_PERM_N + ns], pruneUdEdge[ne * SLICE_PERM_N + ns]);
+    if (ch > depthLeft - 1) continue;
+    kidH[nk] = ch; kidM[nk] = m; kidC[nk] = nc; kidE[nk] = ne; kidS[nk] = ns;
+    nk++;
+  }
+  // Insertion sort by child heuristic ascending (nk <= 10).
+  for (let i = 1; i < nk; i++) {
+    const h0 = kidH[i], m0 = kidM[i], c0 = kidC[i], e0 = kidE[i], s0 = kidS[i];
+    let j = i - 1;
+    while (j >= 0 && kidH[j] > h0) {
+      kidH[j + 1] = kidH[j]; kidM[j + 1] = kidM[j]; kidC[j + 1] = kidC[j]; kidE[j + 1] = kidE[j]; kidS[j + 1] = kidS[j];
+      j--;
+    }
+    kidH[j + 1] = h0; kidM[j + 1] = m0; kidC[j + 1] = c0; kidE[j + 1] = e0; kidS[j + 1] = s0;
+  }
+  for (let i = 0; i < nk; i++) {
+    const m = kidM[i];
     path2.push(m);
-    const found = phase2Dfs(
-      cornerPermMove[cperm * 18 + m],
-      udEdgePermMove[eperm * 18 + m],
-      slicePermMove[sperm * 18 + m],
-      depthLeft - 1,
-      face,
-    );
+    const found = phase2Dfs(kidC[i], kidE[i], kidS[i], depthLeft - 1, (m / 3) | 0);
     if (found) return true;
     path2.pop();
   }
@@ -615,23 +661,105 @@ function d1Order(incumbentD1: number, maxD1: number): number[] {
  * shorter decomposition exists or the budget runs out. Returns the best
  * solution found, or null if the budget ran out before any solution.
  */
-function solveCube(cube: Cubie, budget: number): number[] | null {
-  startCube = cube;
-  nodeBudget = budget;
-  nodesUsed = 0;
-  path1.length = 0;
+// ---------------------------------------------------------------------------
+// Frame rotations: re-express a cube in a rotated frame (rotate facelets,
+// then relabel colours so centres are canonical again). Solving the rotated
+// cube with the standard two-phase subgroup is equivalent to solving the
+// original cube with a different phase-1 axis. A solution move (face Y,
+// power p) in the rotated frame maps back to (face invRelabel[Y], p).
 
+const FACE_NORMALS: number[][] = [
+  [0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1],
+];
+
+function faceletPos(face: number, idx: number): number[] {
+  const r = (idx / 3) | 0;
+  const c = idx % 3;
+  switch (face) {
+    case 0: return [c - 1, 1, r - 1]; // U
+    case 1: return [1, 1 - r, 1 - c]; // R
+    case 2: return [c - 1, 1 - r, 1]; // F
+    case 3: return [c - 1, -1, 1 - r]; // D
+    case 4: return [-1, 1 - r, c - 1]; // L
+    default: return [1 - c, 1 - r, -1]; // B
+  }
+}
+
+type MatFn = (v: number[]) => number[];
+const MAT_ID: MatFn = (v) => [v[0], v[1], v[2]];
+const MAT_RZ: MatFn = (v) => [-v[1], v[0], v[2]]; // about F axis: UD axis -> RL axis
+const MAT_RX: MatFn = (v) => [v[0], -v[2], v[1]]; // about R axis: UD axis -> FB axis
+
+interface Frame {
+  perm: Int32Array; // perm[i] = where facelet i moves to
+  relabel: number[]; // relabel[oldFace] = newFace (where its centre went)
+  invRelabel: number[]; // invRelabel[newFace] = oldFace
+}
+
+function buildFrame(mat: MatFn): Frame {
+  const keyOf = (p: number[], n: number[]) => p.join(',') + '|' + n.join(',');
+  const indexByKey = new Map<string, number>();
+  for (let f = 0; f < 6; f++) {
+    for (let i = 0; i < 9; i++) {
+      indexByKey.set(keyOf(faceletPos(f, i), FACE_NORMALS[f]), f * 9 + i);
+    }
+  }
+  const perm = new Int32Array(54);
+  for (let f = 0; f < 6; f++) {
+    for (let i = 0; i < 9; i++) {
+      const j = indexByKey.get(keyOf(mat(faceletPos(f, i)), mat(FACE_NORMALS[f])))!;
+      perm[f * 9 + i] = j;
+    }
+  }
+  const relabel = new Array<number>(6);
+  for (let f = 0; f < 6; f++) {
+    const n2 = mat(FACE_NORMALS[f]);
+    relabel[f] = FACE_NORMALS.findIndex((n) => n[0] === n2[0] && n[1] === n2[1] && n[2] === n2[2]);
+  }
+  const invRelabel = new Array<number>(6);
+  for (let f = 0; f < 6; f++) invRelabel[relabel[f]] = f;
+  return { perm, relabel, invRelabel };
+}
+
+const FRAMES: Frame[] = [buildFrame(MAT_ID), buildFrame(MAT_RZ), buildFrame(MAT_RX)];
+
+/** Applies a frame to a facelet string: rotate, then relabel colours. */
+function applyFrame(s: string, fr: Frame): string {
+  const moved = new Array<string>(54);
+  for (let i = 0; i < 54; i++) moved[fr.perm[i]] = s[i];
+  let out = '';
+  for (let i = 0; i < 54; i++) out += FACE_NAMES[fr.relabel[FACE_NAMES.indexOf(moved[i])]];
+  return out;
+}
+
+/** Maps a solution found in the rotated frame back to the original frame. */
+function unmapMoves(moves: number[], fr: Frame): number[] {
+  return moves.map((m) => fr.invRelabel[(m / 3) | 0] * 3 + (m % 3));
+}
+
+
+/** Sets the search globals for one cube (in one frame). */
+function beginCube(cube: Cubie): void {
+  startCube = cube;
+  path1.length = 0;
   sTwist = twistCoord(cube);
   sFlip = flipCoord(cube);
   sSlice = sliceCoord(cube);
   sH1 = Math.max(pruneTwist[sTwist * SLICE_N + sSlice], pruneFlip[sFlip * SLICE_N + sSlice]);
+}
 
+/**
+ * Phase A for one frame: phase-1 length from its lower bound up, total
+ * limit 24, keeping the best of the first three productive phase-1 lengths.
+ * Soft-capped: on cap-out the best solution found so far is kept.
+ */
+function phaseA(cube: Cubie): { sol: number[]; d1: number } | null {
+  beginCube(cube);
+  subStart = nodesUsed;
+  subCap = 4_000_000;
   let kept: number[] | null = null;
   let keptD1 = 0;
   try {
-    // Phase A: first solution, generous total limit.
-    roundCap = Infinity;
-    roundStart = 0;
     let firstD1 = -1;
     for (let d1 = sH1; d1 <= 16; d1++) {
       const sol = searchRound(d1, 24);
@@ -641,39 +769,105 @@ function solveCube(cube: Cubie, budget: number): number[] | null {
           kept = sol;
           keptD1 = roundBestD1;
         }
-        if (d1 >= firstD1 + 2 || (kept !== null && kept.length <= 18)) break;
+        if (d1 >= firstD1 + 2 || kept.length <= 18) break;
       }
-    }
-    // Phase B: iterative improvement, one move at a time, each round capped.
-    while (kept !== null && kept.length > 14) {
-      const target = kept.length - 1;
-      roundStart = nodesUsed;
-      roundCap = 10_000_000;
-      let found: number[] | null = null;
-      let foundD1 = 0;
-      try {
-        for (const d1 of d1Order(keptD1, Math.min(target, 16))) {
-          const sol = searchRound(d1, target);
-          if (sol !== null) {
-            found = sol;
-            foundD1 = roundBestD1;
-            break;
-          }
-        }
-      } catch (e) {
-        if (!(e instanceof BudgetOut)) throw e;
-        // Round cut off: keep the incumbent and stop improving this cube.
-        break;
-      }
-      if (found === null) break; // no strictly shorter solution exists
-      kept = found;
-      keptD1 = foundD1;
     }
   } catch (e) {
-    if (!(e instanceof BudgetOut)) throw e;
-    // Budget exhausted: `kept` already holds the best complete solution.
+    if (!(e instanceof CapOut) && !(e instanceof BudgetOut)) throw e;
+    if (kept === null && roundBest !== null) {
+      kept = roundBest;
+      keptD1 = roundBestD1;
+    }
+  } finally {
+    subCap = Infinity;
   }
-  return kept;
+  return kept === null ? null : { sol: kept, d1: keptD1 };
+}
+
+/**
+ * Phase B for one frame: lower the total limit one move at a time. Each
+ * round is soft-capped; a capped round that found nothing ends this frame's
+ * improvement (the budget is better spent on another frame), while a round
+ * that completes proves no shorter decomposition exists for this frame.
+ */
+function improve(cube: Cubie, kept: number[], keptD1: number): number[] {
+  beginCube(cube);
+  let best = kept;
+  let bestD1 = keptD1;
+  while (best.length > 14) {
+    const target = best.length - 1;
+    subStart = nodesUsed;
+    subCap = 20_000_000;
+    let found: number[] | null = null;
+    let foundD1 = 0;
+    let capped = false;
+    try {
+      for (const d1 of d1Order(bestD1, Math.min(target, 16))) {
+        const sol = searchRound(d1, target);
+        if (sol !== null) {
+          found = sol;
+          foundD1 = roundBestD1;
+          break;
+        }
+      }
+    } catch (e) {
+      if (!(e instanceof CapOut) && !(e instanceof BudgetOut)) throw e;
+      capped = true;
+      if (roundBest !== null) {
+        found = roundBest;
+        foundD1 = roundBestD1;
+      }
+    } finally {
+      subCap = Infinity;
+    }
+    if (found === null) break;
+    best = found;
+    bestD1 = foundD1;
+    if (capped) break;
+  }
+  return best;
+}
+
+/**
+ * Solves one cube (given as a facelet string) by trying all three frames:
+ * phase A in each frame, then phase-B improvement in order of increasing
+ * phase-A length, all sharing the cube's node budget. Returns the best
+ * solution in the original frame, or null if no frame produced one.
+ */
+function solveCubeFrames(text: string, budget: number): number[] | null {
+  nodeBudget = budget;
+  nodesUsed = 0;
+  const frameCubes: (Cubie | null)[] = FRAMES.map((fr) => fromFacelets(applyFrame(text, fr)));
+  const phaseAResults: ({ sol: number[]; d1: number } | null)[] = [];
+  for (let fi = 0; fi < FRAMES.length; fi++) {
+    const fc = frameCubes[fi];
+    if (fc === null) {
+      phaseAResults.push(null);
+      continue;
+    }
+    phaseAResults.push(phaseA(fc));
+    if (nodesUsed >= nodeBudget) break;
+  }
+  while (phaseAResults.length < FRAMES.length) phaseAResults.push(null);
+  const order = [0, 1, 2].sort((x, y) => {
+    const rx = phaseAResults[x];
+    const ry = phaseAResults[y];
+    const lx = rx === null ? Infinity : rx.sol.length;
+    const ly = ry === null ? Infinity : ry.sol.length;
+    return lx - ly || x - y;
+  });
+  let best: number[] | null = null;
+  for (const fi of order) {
+    const r = phaseAResults[fi];
+    if (r === null) continue;
+    const fc = frameCubes[fi];
+    if (fc === null) continue;
+    const improved = improve(fc, r.sol, r.d1);
+    const mapped = unmapMoves(improved, FRAMES[fi]);
+    if (best === null || mapped.length < best.length) best = mapped;
+    if (best.length <= 14 || nodesUsed >= nodeBudget) break;
+  }
+  return best;
 }
 
 // ---------------------------------------------------------------------------
@@ -695,19 +889,16 @@ function main(): void {
     .sort();
   // One shared deterministic work budget for the whole set, plus a per-cube
   // cap, so no single cube can starve the others.
-  let globalBudget = 250_000_000;
-  const perCubeCap = 30_000_000;
+  let globalBudget = 550_000_000;
+  const perCubeCap = 60_000_000;
   for (const id of ids) {
     let answer = '';
     try {
       const text = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
-      const cube = fromFacelets(text);
-      if (cube !== null) {
-        const budget = Math.max(0, Math.min(perCubeCap, globalBudget));
-        const sol = solveCube(cube, budget);
-        globalBudget -= nodesUsed;
-        if (sol !== null) answer = sol.map(moveName).join(' ');
-      }
+      const budget = Math.max(0, Math.min(perCubeCap, globalBudget));
+      const sol = solveCubeFrames(text, budget);
+      globalBudget -= nodesUsed;
+      if (sol !== null) answer = sol.map(moveName).join(' ');
     } catch {
       answer = '';
     }
